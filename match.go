@@ -559,10 +559,10 @@ func (m *matcher) between(n *filterNode, among *goaring.Bitmap) (*goaring.Bitmap
 		if n.high.set {
 			high = n.high.value.f
 		}
-		m.mark(c, among, func(v uint64) bool {
-			x := math.Float64frombits(v)
-			return x >= low && x <= high && (!n.low.open || x != low) && (!n.high.open || x != high)
-		})
+		if high < low || (high == low && (n.low.open || n.high.open)) {
+			return none, nil
+		}
+		m.markFloatRange(c, among, low, high, n.low.open, n.high.open)
 	} else {
 		low, high := c.base, int64(math.MaxInt64)
 		if n.low.set {
@@ -700,37 +700,195 @@ func (m *matcher) mark(c *column, among *goaring.Bitmap, ok func(uint64) bool) {
 	}
 }
 
+// bulkMarkBits sets all bits in [docStart, docEnd). docStart must be a multiple of 64.
+func bulkMarkBits(dst []uint64, docStart, docEnd int) {
+	w := docStart >> 6
+	fullEnd := docEnd >> 6
+	for ; w < fullEnd; w++ {
+		dst[w] = ^uint64(0)
+	}
+	if rem := docEnd & 63; rem != 0 {
+		dst[fullEnd] |= (uint64(1) << rem) - 1
+	}
+}
+
+// markFloatRange sets the bits of documents in among with a float64 value inside
+// the given bounds, using 256-doc zone maps when broad and large enough.
+func (m *matcher) markFloatRange(c *column, among *goaring.Bitmap, low, high float64, lowOpen, highOpen bool) {
+	ok := func(v uint64) bool {
+		x := math.Float64frombits(v)
+		return x >= low && x <= high && (!lowOpen || x != low) && (!highOpen || x != high)
+	}
+	if c.totalDocs < zoneMinDocs || (among != m.ix.all && among.Count()*16 < uint64(c.totalDocs)) {
+		m.mark(c, among, ok)
+		return
+	}
+	zones := c.ensureFloatZones()
+	wanted := m.bits
+	n := int(m.ix.n)
+	if among != m.ix.all {
+		m.members = among.AppendWords(m.members[:0])
+		wanted = wanted[:len(m.members)]
+	}
+	for b, z := range zones {
+		docStart := b << zoneShift
+		wStart := docStart >> 6
+		if wStart >= len(wanted) {
+			break
+		}
+		if !z.hasAny || z.max < low || (lowOpen && z.max == low) || z.min > high || (highOpen && z.min == high) {
+			continue
+		}
+		docEnd := min(docStart+zoneSize, n)
+		wEnd := min(wStart+4, len(wanted))
+		if z.allPresent && (z.min > low || (!lowOpen && z.min == low)) && (z.max < high || (!highOpen && z.max == high)) {
+			if among == m.ix.all {
+				bulkMarkBits(wanted, docStart, docEnd)
+			} else {
+				copy(wanted[wStart:wEnd], m.members[wStart:wEnd])
+			}
+			continue
+		}
+		if c.offsets.w == 0 {
+			raw := c.values.b
+			if among == m.ix.all {
+				for i := wStart; i < wEnd; i++ {
+					end := min(64*(i+1), docEnd)
+					var matched uint64
+					for doc := 64 * i; doc < end; doc++ {
+						x := math.Float64frombits(le.Uint64(raw[8*doc:]))
+						if x >= low && x <= high && (!lowOpen || x != low) && (!highOpen || x != high) {
+							matched |= 1 << (doc & 63)
+						}
+					}
+					wanted[i] = matched
+				}
+			} else {
+				for i := wStart; i < wEnd; i++ {
+					var matched uint64
+					for w := m.members[i]; w != 0; w &= w - 1 {
+						bit := bits.TrailingZeros64(w)
+						doc := 64*i + bit
+						x := math.Float64frombits(le.Uint64(raw[8*doc:]))
+						if x >= low && x <= high && (!lowOpen || x != low) && (!highOpen || x != high) {
+							matched |= 1 << bit
+						}
+					}
+					wanted[i] = matched
+				}
+			}
+			continue
+		}
+		m.markMultiBlock(c, among, wanted, docStart, docEnd, wStart, wEnd, ok)
+	}
+}
+
+func (m *matcher) markMultiBlock(c *column, among *goaring.Bitmap, wanted []uint64, docStart, docEnd, wStart, wEnd int, ok func(uint64) bool) {
+	if among == m.ix.all {
+		lo := int(c.offsets.at(docStart))
+		for d := docStart; d < docEnd; d++ {
+			hi := int(c.offsets.at(d + 1))
+			for ; lo < hi; lo++ {
+				if ok(c.values.at(lo)) {
+					wanted[d>>6] |= 1 << (d & 63)
+					lo = hi
+					break
+				}
+			}
+		}
+		return
+	}
+	for i := wStart; i < wEnd; i++ {
+		var matched uint64
+		for w := m.members[i]; w != 0; w &= w - 1 {
+			bit := bits.TrailingZeros64(w)
+			d := 64*i + bit
+			for lo, hi := c.find(uint32(d)); lo < hi; lo++ {
+				if ok(c.values.at(lo)) {
+					matched |= 1 << bit
+					break
+				}
+			}
+		}
+		wanted[i] = matched
+	}
+}
+
 // markRange is mark for a range. If the field has one value for each document, it has
 // no branch that depends on the numbers.
 func (m *matcher) markRange(c *column, among *goaring.Bitmap, first, span uint64) {
-	if c.offsets.w != 0 {
-		m.mark(c, among, func(v uint64) bool { return v-first <= span })
-		return
-	}
-	wanted := m.bits
-	if among.Count() < uint64(m.ix.n)/8 {
+	if among != m.ix.all && among.Count()*16 < uint64(c.totalDocs) {
+		if c.offsets.w != 0 {
+			m.mark(c, among, func(v uint64) bool { return v-first <= span })
+			return
+		}
+		wanted := m.bits
 		m.each(among, func(d uint32) {
 			_, out := bits.Sub64(span, c.values.at(int(d))-first, 0)
 			wanted[d>>6] |= (out ^ 1) << (d & 63)
 		})
 		return
 	}
+	n := int(m.ix.n)
+	if c.totalDocs < zoneMinDocs || c.kind == float64Kind {
+		if c.offsets.w != 0 {
+			m.mark(c, among, func(v uint64) bool { return v-first <= span })
+			return
+		}
+		wanted := m.bits
+		if among != m.ix.all {
+			m.members = among.AppendWords(m.members[:0])
+			wanted = wanted[:len(m.members)]
+		}
+		m.markRangeWords(c, among, wanted, 0, len(wanted), n, first, span)
+		return
+	}
+	zones := c.ensureZones()
+	wanted := m.bits
 	if among != m.ix.all {
 		m.members = among.AppendWords(m.members[:0])
 		wanted = wanted[:len(m.members)]
 	}
-	for i := range wanted {
+	for b, z := range zones {
+		docStart := b << zoneShift
+		wStart := docStart >> 6
+		if wStart >= len(wanted) {
+			break
+		}
+		if !z.hasAny || z.max < first || (z.min > first && z.min-first > span) {
+			continue
+		}
+		docEnd := min(docStart+zoneSize, n)
+		wEnd := min(wStart+4, len(wanted))
+		if z.allPresent && z.min >= first && z.max-first <= span {
+			if among == m.ix.all {
+				bulkMarkBits(wanted, docStart, docEnd)
+			} else {
+				copy(wanted[wStart:wEnd], m.members[wStart:wEnd])
+			}
+			continue
+		}
+		if c.offsets.w != 0 {
+			m.markMultiBlock(c, among, wanted, docStart, docEnd, wStart, wEnd, func(v uint64) bool { return v-first <= span })
+			continue
+		}
+		m.markRangeWords(c, among, wanted, wStart, wEnd, n, first, span)
+	}
+}
+
+func (m *matcher) markRangeWords(c *column, among *goaring.Bitmap, wanted []uint64, wStart, wEnd, n int, first, span uint64) {
+	for i := wStart; i < wEnd; i++ {
 		w := ^uint64(0)
 		if among != m.ix.all {
 			w = m.members[i]
 		}
-		if bits.OnesCount64(w) >= fewMembers && 64*i+64 <= int(m.ix.n) {
+		if bits.OnesCount64(w) >= fewMembers && 64*i+64 <= n {
 			wanted[i] = w & c.values.within(i, first, span)
 			continue
 		}
 		for ; w != 0; w &= w - 1 {
 			d := 64*i + bits.TrailingZeros64(w)
-			if d >= int(m.ix.n) {
+			if d >= n {
 				break
 			}
 			_, out := bits.Sub64(span, c.values.at(d)-first, 0)
