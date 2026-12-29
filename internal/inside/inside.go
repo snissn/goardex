@@ -29,6 +29,10 @@ var Declared func(fields any) (any, error)
 // Values adds the parts of a []goardex.Value to dst.
 var Values func(dst []Value, values any) []Value
 
+// Stage validates one document's []goardex.Value against a checker *goardex.Builder
+// without adding it, and returns its key and a deep-cloned []goardex.Value.
+var Stage func(checker, values any) (key string, cloned any, err error)
+
 // Wish returns the parts of a goardex.Filter.
 var Wish func(filter any) Filter
 

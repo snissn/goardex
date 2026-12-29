@@ -3,6 +3,7 @@
 package goardex
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,8 +13,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/jpg/goardex/analysis"
+	"github.com/jpg/goardex/internal/inside"
 	"github.com/jpg/goardex/internal/phrase"
 )
+
+func init() {
+	inside.Stage = func(checker, values any) (string, any, error) {
+		return checker.(*Builder).stage(values.([]Value))
+	}
+}
 
 // Builder collects documents and writes them as an index. It keeps them in
 // memory until then, with their words in about the space that the index takes.
@@ -146,24 +154,8 @@ func (b *Builder) Add(values ...Value) error {
 	if b.n == maxDocs {
 		return errFullIndex
 	}
-	if b.key != nil && !slices.ContainsFunc(values, func(v Value) bool { return v.spec.name == b.key.name }) {
-		return fmt.Errorf("goardex: document %d has no key", b.n)
-	}
-	b.tries++
-	b.text = b.text[:0]
-	for _, v := range values {
-		f := b.byName[v.spec.name]
-		err := v.err
-		if err == nil {
-			err = b.check(f, v)
-		}
-		if err == nil && f.try == b.tries {
-			err = errors.New("given twice")
-		}
-		if err != nil {
-			return fmt.Errorf("goardex: document %d, field %q: %w", b.n, v.spec.name, err)
-		}
-		f.try = b.tries
+	if err := b.validate(values); err != nil {
+		return err
 	}
 	for _, v := range values {
 		if v.set {
@@ -186,6 +178,55 @@ func (b *Builder) Add(values ...Value) error {
 		}
 	}
 	return nil
+}
+
+// validate checks one document's values, leaving text words in f.added.
+func (b *Builder) validate(values []Value) error {
+	if b.key != nil && !slices.ContainsFunc(values, func(v Value) bool { return v.spec.name == b.key.name }) {
+		return fmt.Errorf("goardex: document %d has no key", b.n)
+	}
+	b.tries++
+	b.text = b.text[:0]
+	for _, v := range values {
+		f := b.byName[v.spec.name]
+		err := v.err
+		if err == nil {
+			err = b.check(f, v)
+		}
+		if err == nil && f.try == b.tries {
+			err = errors.New("given twice")
+		}
+		if err != nil {
+			return fmt.Errorf("goardex: document %d, field %q: %w", b.n, v.spec.name, err)
+		}
+		f.try = b.tries
+	}
+	return nil
+}
+
+// stage validates one document without adding it, and returns its key and a deep copy
+// of its values.
+func (b *Builder) stage(values []Value) (string, []Value, error) {
+	if err := b.validate(values); err != nil {
+		return "", nil, err
+	}
+	key := ""
+	cloned := make([]Value, len(values))
+	for i, v := range values {
+		if v.spec.kind == keyKind {
+			key = v.strings[0]
+		}
+		cloned[i] = v.clone()
+	}
+	return key, cloned, nil
+}
+
+func (v Value) clone() Value {
+	v.strings = slices.Clone(v.strings)
+	v.numbers = slices.Clone(v.numbers)
+	v.vector = slices.Clone(v.vector)
+	v.bytes = bytes.Clone(v.bytes)
+	return v
 }
 
 // check finds whatever could stop a value from being added, and leaves a

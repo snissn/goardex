@@ -243,17 +243,15 @@ func TestNothingIsKept(t *testing.T) {
 		if found, err := w.Remove("x"); !found || err != nil {
 			t.Fatal(found, err)
 		}
-		if must(t, w.Commit()); len(w.fresh) != 0 {
-			t.Errorf("%d files are kept", len(w.fresh))
+		if must(t, w.Commit()); len(w.pending) != 0 || len(w.pendingByKey) != 0 {
+			t.Errorf("%d pending slots, %d keys are kept", len(w.pending), len(w.pendingByKey))
 		}
 	}
 	for range 5 {
 		must(t, w.Set(id.Value("x")), w.Set(id.Value("y")))
 	}
-	for i, f := range w.fresh[:len(w.fresh)-1] {
-		if f.file != nil {
-			t.Errorf("file %d is kept", i)
-		}
+	if len(w.pending) != 2 || len(w.pendingByKey) != 2 {
+		t.Errorf("got %d pending slots, %d keys; want 2", len(w.pending), len(w.pendingByKey))
 	}
 	if found, err := w.Remove("a"); !found || err != nil {
 		t.Fatal(found, err)
@@ -269,7 +267,7 @@ func TestNothingIsKept(t *testing.T) {
 		t.Error(got)
 	}
 	must(t, w.Set(id.Value("z")), w.Close())
-	if w.builder != nil || w.added != nil {
+	if w.checker != nil || w.pending != nil || w.pendingByKey != nil {
 		t.Error("a closed Writer keeps what was added")
 	}
 }

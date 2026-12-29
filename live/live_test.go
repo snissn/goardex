@@ -823,11 +823,8 @@ func TestBadSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.fields = []goardex.Field{id, id}
-	_, removing := w.Remove("a")
-	for _, err := range []error{removing, w.Set(id.Value("a")), w.Commit()} {
-		if err == nil {
-			t.Error("no Builder can be made, and there is no error")
-		}
+	if err := w.Commit(); err == nil {
+		t.Error("no Builder can be made, and there is no error")
 	}
 }
 

@@ -36,25 +36,18 @@ type Writer struct {
 	lastLock sync.Mutex
 	gone     []map[uint32]bool // of each segment of last, documents deleted since
 
-	// Documents added since, by key. Most are in builder. A key that is changed again
-	// makes a file of what builder has, in fresh, because a Builder cannot take a
-	// document back.
-	added   map[string]place
-	builder *goardex.Builder
-	fresh   []*addition
-	docs    uint32 // in builder
+	// Documents added since the last commit, in order. Repeated Set calls on the same
+	// key overwrite its pendingDoc slot in place; Remove clears it. checker validates
+	// and clones each document synchronously without advancing a Builder.
+	pending      []pendingDoc
+	pendingByKey map[string]int
+	checker      *goardex.Builder
 }
 
-// place is a document of one of fresh, or of builder if file is their number.
-type place struct {
-	file int
-	doc  uint32
-}
-
-// addition is a file that is only in memory.
-type addition struct {
-	segment
-	gone map[uint32]bool
+// pendingDoc holds one uncommitted document, or the zero value once removed.
+type pendingDoc struct {
+	values []goardex.Value
+	live   bool
 }
 
 // Open opens a folder to change its index, or makes one without documents if there is
@@ -94,7 +87,7 @@ func open(f folder, fields []goardex.Field) (*Writer, error) {
 	if err := w.renew(); err != nil {
 		return nil, err
 	}
-	empty, err := made(w.write)
+	empty, err := made(func(to io.Writer) error { _, err := w.checker.WriteTo(to); return err })
 	if err == nil && !slices.ContainsFunc(empty.ix.Fields(), func(f goardex.FieldInfo) bool { return f.Type == inside.Key.String() }) {
 		err = errors.New("goardex: an index that changes needs a key")
 	}
@@ -124,8 +117,8 @@ func open(f folder, fields []goardex.Field) (*Writer, error) {
 
 // renew forgets what has been added.
 func (w *Writer) renew() (err error) {
-	w.added, w.fresh, w.docs = map[string]place{}, nil, 0
-	w.builder, err = goardex.NewBuilder(w.fields...)
+	w.pending, w.pendingByKey = nil, map[string]int{}
+	w.checker, err = goardex.NewBuilder(w.fields...)
 	return err
 }
 
@@ -136,29 +129,24 @@ func (w *Writer) Set(values ...goardex.Value) error {
 	if w.last == nil {
 		return ErrClosed
 	}
-	key, ok := "", false
-	for _, v := range inside.Values(nil, values) {
-		if v.Field.Kind == inside.Key && len(v.Strings) == 1 {
-			key, ok = v.Strings[0], true
-		}
+	key, raw, err := inside.Stage(w.checker, values)
+	if err != nil {
+		return err
 	}
-	if at, again := w.added[key]; ok && again && at.file == len(w.fresh) {
-		if err := w.flush(); err != nil {
-			return err
-		}
+	cloned := raw.([]goardex.Value)
+	if slot, again := w.pendingByKey[key]; again {
+		w.pending[slot].values = cloned
+		return nil
 	}
 	old, err := w.find(key)
 	if err != nil {
 		return err
 	}
-	if err := w.builder.Add(values...); err != nil {
-		return err
-	}
 	if old != nil {
 		old()
 	}
-	w.added[key] = place{len(w.fresh), w.docs}
-	w.docs++
+	w.pendingByKey[key] = len(w.pending)
+	w.pending = append(w.pending, pendingDoc{values: cloned, live: true})
 	return nil
 }
 
@@ -167,10 +155,13 @@ func (w *Writer) Remove(key string) (found bool, err error) {
 	if w.last == nil {
 		return false, ErrClosed
 	}
-	if at, ok := w.added[key]; ok && at.file == len(w.fresh) {
-		if err := w.flush(); err != nil {
-			return false, err
+	if slot, ok := w.pendingByKey[key]; ok {
+		w.pending[slot] = pendingDoc{}
+		delete(w.pendingByKey, key)
+		if len(w.pendingByKey) == 0 {
+			w.pending = w.pending[:0]
 		}
+		return true, nil
 	}
 	remove, err := w.find(key)
 	if remove == nil {
@@ -180,17 +171,8 @@ func (w *Writer) Remove(key string) (found bool, err error) {
 	return true, nil
 }
 
-// find looks for a document that is not in builder, and returns what deletes it.
+// find looks for a document in the last generation, and returns what deletes it.
 func (w *Writer) find(key string) (remove func(), err error) {
-	if at, ok := w.added[key]; ok {
-		return func() {
-			delete(w.added, key)
-			f := w.fresh[at.file]
-			if f.gone[at.doc] = true; len(f.gone) == f.ix.Len() {
-				*f = addition{} // a key that is set again and again would fill the memory
-			}
-		}, nil
-	}
 	for i, s := range w.last.segments {
 		doc, err := s.ix.Lookup(key)
 		if errors.Is(err, goardex.ErrNoDocument) {
@@ -209,26 +191,6 @@ func (w *Writer) find(key string) (remove func(), err error) {
 		}
 	}
 	return nil, nil
-}
-
-// flush makes a file of what builder has.
-func (w *Writer) flush() error {
-	s, err := made(w.write)
-	var b *goardex.Builder
-	if err == nil {
-		b, err = goardex.NewBuilder(w.fields...)
-	}
-	if err != nil {
-		return err
-	}
-	w.fresh, w.builder, w.docs = append(w.fresh, &addition{segment: *s, gone: map[uint32]bool{}}), b, 0
-	return nil
-}
-
-// write writes builder's file.
-func (w *Writer) write(to io.Writer) error {
-	_, err := w.builder.WriteTo(to)
-	return err
 }
 
 func made(write func(io.Writer) error) (*segment, error) {
@@ -297,7 +259,7 @@ func (w *Writer) commit(ctx context.Context, whole bool) error {
 			next.segments = append(next.segments, s)
 		}
 	}
-	if len(w.added) > 0 {
+	if len(w.pendingByKey) > 0 {
 		s, err := w.addition(ctx)
 		if err != nil {
 			return err
@@ -368,28 +330,22 @@ func (s *segment) without(gone map[uint32]bool) *segment {
 	return &out
 }
 
-// addition makes one segment of every document that was added and is still wanted.
+// addition makes one segment of every document that was added and is still wanted,
+// without mutating pending state so a failed commit can be retried.
 func (w *Writer) addition(ctx context.Context) (*segment, error) {
-	if w.docs > 0 {
-		if err := w.flush(); err != nil {
-			return nil, err
-		}
-	}
-	var all []*segment
-	for _, f := range w.fresh {
-		if f.ix == nil {
+	b, err := goardex.NewBuilder(w.fields...)
+	for i := 0; i < len(w.pending) && err == nil; i++ {
+		if !w.pending[i].live {
 			continue
 		}
-		s := &f.segment
-		if len(f.gone) > 0 {
-			s = s.without(f.gone)
+		if err = ctx.Err(); err == nil {
+			err = b.Add(w.pending[i].values...)
 		}
-		all = append(all, s)
 	}
-	if len(all) == 1 && all[0].dead == nil {
-		return all[0], nil
+	if err != nil {
+		return nil, err
 	}
-	return merge(ctx, all)
+	return made(func(to io.Writer) error { _, err := b.WriteTo(to); return err })
 }
 
 func merge(ctx context.Context, segments []*segment) (*segment, error) {
@@ -552,6 +508,6 @@ func (w *Writer) Close() error {
 	for _, h := range w.held {
 		err = errors.Join(err, h.Close())
 	}
-	w.held, w.gone, w.added, w.builder, w.fresh = nil, nil, nil, nil, nil
+	w.held, w.gone, w.pending, w.pendingByKey, w.checker = nil, nil, nil, nil, nil
 	return err
 }
