@@ -61,19 +61,149 @@ func (c Column[T]) All(doc Doc) iter.Seq[T] {
 
 // column is a field's Column section.
 type column struct {
-	kind    kind
-	base    int64
-	docs    uint32
-	offsets array // width 0 if no document has several values
-	values  array
-	present *goaring.Bitmap
-	words   uint32 // keyword and key: how many there are
+	kind      kind
+	base      int64
+	docs      uint32
+	totalDocs uint32
+	offsets   array // width 0 if no document has several values
+	values    array
+	present   *goaring.Bitmap
+	words     uint32 // keyword and key: how many there are
 
 	once sync.Once
 	err  error
 
 	reading  sync.Once // of every word, before a Column of strings
 	wordsErr error
+
+	zonesOnce sync.Once
+	zones     []zone
+	fzones    []fzone
+}
+
+const (
+	zoneShift   = 8
+	zoneSize    = 1 << zoneShift // 256
+	zoneMinDocs = 512
+)
+
+type zone struct {
+	min, max   uint64
+	hasAny     bool
+	allPresent bool
+}
+
+type fzone struct {
+	min, max   float64
+	hasAny     bool
+	allPresent bool
+}
+
+// ensureZones lazily computes per-256-doc raw uint64 min/max zone maps.
+func (c *column) ensureZones() []zone {
+	c.zonesOnce.Do(func() {
+		n := int(c.totalDocs)
+		numBlocks := (n + zoneSize - 1) / zoneSize
+		zones := make([]zone, numBlocks)
+		for b := range numBlocks {
+			docStart := b * zoneSize
+			docEnd := min(docStart+zoneSize, n)
+			z := zone{allPresent: true}
+			if c.offsets.w == 0 {
+				for doc := docStart; doc < docEnd; doc++ {
+					v := c.values.at(doc)
+					// A missing value in a single-valued column is stored as 0.
+					if c.present != nil && v == 0 && !c.present.Contains(uint32(doc)) {
+						z.allPresent = false
+						continue
+					}
+					if !z.hasAny {
+						z.min, z.max, z.hasAny = v, v, true
+					} else if v < z.min {
+						z.min = v
+					} else if v > z.max {
+						z.max = v
+					}
+				}
+			} else {
+				lo := int(c.offsets.at(docStart))
+				for doc := docStart; doc < docEnd; doc++ {
+					hi := int(c.offsets.at(doc + 1))
+					if lo == hi {
+						z.allPresent = false
+						continue
+					}
+					for ; lo < hi; lo++ {
+						v := c.values.at(lo)
+						if !z.hasAny {
+							z.min, z.max, z.hasAny = v, v, true
+						} else if v < z.min {
+							z.min = v
+						} else if v > z.max {
+							z.max = v
+						}
+					}
+				}
+			}
+			zones[b] = z
+		}
+		c.zones = zones
+	})
+	return c.zones
+}
+
+// ensureFloatZones lazily computes per-256-doc float64 min/max zone maps.
+func (c *column) ensureFloatZones() []fzone {
+	c.zonesOnce.Do(func() {
+		n := int(c.totalDocs)
+		numBlocks := (n + zoneSize - 1) / zoneSize
+		zones := make([]fzone, numBlocks)
+		for b := range numBlocks {
+			docStart := b * zoneSize
+			docEnd := min(docStart+zoneSize, n)
+			z := fzone{allPresent: true}
+			if c.offsets.w == 0 {
+				for doc := docStart; doc < docEnd; doc++ {
+					raw := c.values.at(doc)
+					// A missing value in a single-valued column is stored as 0 (+0.0).
+					if c.present != nil && raw == 0 && !c.present.Contains(uint32(doc)) {
+						z.allPresent = false
+						continue
+					}
+					v := math.Float64frombits(raw)
+					if !z.hasAny {
+						z.min, z.max, z.hasAny = v, v, true
+					} else if v < z.min {
+						z.min = v
+					} else if v > z.max {
+						z.max = v
+					}
+				}
+			} else {
+				lo := int(c.offsets.at(docStart))
+				for doc := docStart; doc < docEnd; doc++ {
+					hi := int(c.offsets.at(doc + 1))
+					if lo == hi {
+						z.allPresent = false
+						continue
+					}
+					for ; lo < hi; lo++ {
+						v := math.Float64frombits(c.values.at(lo))
+						if !z.hasAny {
+							z.min, z.max, z.hasAny = v, v, true
+						} else if v < z.min {
+							z.min = v
+						} else if v > z.max {
+							z.max = v
+						}
+					}
+				}
+			}
+			zones[b] = z
+		}
+		c.fzones = zones
+	})
+	return c.fzones
 }
 
 func openColumn(data []byte, k kind, n uint32) (*column, error) {
@@ -81,7 +211,7 @@ func openColumn(data []byte, k kind, n uint32) (*column, error) {
 		return nil, damaged("column is cut short")
 	}
 	count := le.Uint64(data)
-	c := &column{kind: k, base: int64(le.Uint64(data[8:])), docs: le.Uint32(data[16:])}
+	c := &column{kind: k, base: int64(le.Uint64(data[8:])), docs: le.Uint32(data[16:]), totalDocs: n}
 	w, o := data[20], data[21]
 	if w > 8 || w&(w-1) != 0 || o != 0 && o != 4 && o != 8 || k.wide() && w != 8 ||
 		k == boolKind && w > 1 || (k == keyKind || k == keywordKind) && w > 4 ||
